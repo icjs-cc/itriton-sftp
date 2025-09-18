@@ -134,9 +134,27 @@ export class ArchiveTransfer {
   private async createArchive(files: TransferInfo[], archivePath: string): Promise<void> {
     return new Promise((resolve, reject) => {
       const output = fs.createWriteStream(archivePath);
-      const archive = archiver(this.config.run.archiveFormat === 'zip' ? 'zip' : 'tar', {
-        gzip: this.config.run.archiveFormat === 'tar.gz'
-      });
+      
+      // 根据格式创建不同的压缩器
+      const format = this.config.run.archiveFormat || 'tar.gz';
+      let archive: archiver.Archiver;
+      
+      if (format === 'zip') {
+        archive = archiver('zip', {
+          zlib: { level: 9 } // 最高压缩级别
+        });
+      } else {
+        // tar.gz 格式
+        archive = archiver('tar', {
+          gzip: true,
+          gzipOptions: {
+            level: 9,
+            memLevel: 9
+          }
+        });
+      }
+      
+      this.log(`📦 创建压缩包格式: ${format}`, LogLevel.DEBUG);
 
       output.on('close', () => {
         this.log(`✅ 压缩包创建完成: ${archivePath} (${archive.pointer()} bytes)`, LogLevel.DEBUG);
@@ -191,6 +209,55 @@ export class ArchiveTransfer {
   }
 
   /**
+   * 验证远程压缩包完整性
+   * @param remoteArchivePath 远程压缩包路径
+   * @param archiveName 压缩包文件名
+   */
+  private async verifyArchive(remoteArchivePath: string, archiveName: string): Promise<void> {
+    try {
+      this.log('🔍 正在验证压缩包完整性...', LogLevel.INFO);
+      
+      // 检查文件是否存在
+      const exists = await this.sftp.exists(remoteArchivePath);
+      if (!exists) {
+        throw new Error(`远程压缩包不存在: ${remoteArchivePath}`);
+      }
+
+      // 获取文件大小
+      const stat = await this.sftp.stat(remoteArchivePath);
+      if (stat.size === 0) {
+        throw new Error('远程压缩包大小为0，可能上传失败');
+      }
+
+      this.log(`📊 远程压缩包大小: ${stat.size} bytes`, LogLevel.DEBUG);
+
+      // 根据格式验证压缩包
+      const format = this.config.run.archiveFormat || 'tar.gz';
+      let testCommand: string;
+      
+      if (format === 'zip') {
+        testCommand = `cd ${this.config.run.remotePath} && unzip -t ${archiveName}`;
+      } else {
+        // tar.gz 格式
+        testCommand = `cd ${this.config.run.remotePath} && tar -tzf ${archiveName} > /dev/null`;
+      }
+
+      this.log(`执行验证命令: ${testCommand}`, LogLevel.DEBUG);
+      
+      const result = await this.ssh.execCommand(testCommand);
+      
+      if (result.code !== 0) {
+        this.log(`验证命令错误输出: ${result.stderr}`, LogLevel.ERROR);
+        throw new Error(`压缩包验证失败: ${result.stderr || '压缩包可能损坏'}`);
+      }
+      
+      this.log('✅ 压缩包验证通过', LogLevel.INFO);
+    } catch (error) {
+      throw new Error(`压缩包验证失败: ${error instanceof Error ? error.message : 'Unknown error'}`);
+    }
+  }
+
+  /**
    * 在服务器上解压文件
    * @param remoteArchivePath 远程压缩包路径
    * @param archiveName 压缩包文件名
@@ -199,18 +266,37 @@ export class ArchiveTransfer {
     try {
       this.log('📦 正在解压文件...', LogLevel.INFO);
       
-      // 构建解压命令
-      const extractCommand = (this.config.run.extractCommand || 'cd {remotePath} && tar -xzf {archiveName} && rm {archiveName}')
+      // 根据压缩格式选择解压命令
+      const format = this.config.run.archiveFormat || 'tar.gz';
+      let extractCommand: string;
+      
+      if (this.config.run.extractCommand) {
+        // 使用用户自定义的解压命令
+        extractCommand = this.config.run.extractCommand;
+      } else {
+        // 使用默认解压命令
+        if (format === 'zip') {
+          extractCommand = 'cd {remotePath} && unzip -o {archiveName} && rm {archiveName}';
+        } else {
+          // tar.gz 格式
+          extractCommand = 'cd {remotePath} && tar -xzf {archiveName} && rm {archiveName}';
+        }
+      }
+      
+      // 替换变量
+      const finalCommand = extractCommand
         .replace(/{remotePath}/g, this.config.run.remotePath)
         .replace(/{archiveName}/g, archiveName);
 
-      this.log(`执行解压命令: ${extractCommand}`, LogLevel.DEBUG);
+      this.log(`执行解压命令: ${finalCommand}`, LogLevel.DEBUG);
       
       // 执行解压命令
-      const result = await this.ssh.execCommand(extractCommand);
+      const result = await this.ssh.execCommand(finalCommand);
       
       if (result.code !== 0) {
-        throw new Error(`解压命令执行失败: ${result.stderr}`);
+        this.log(`解压命令标准输出: ${result.stdout}`, LogLevel.DEBUG);
+        this.log(`解压命令错误输出: ${result.stderr}`, LogLevel.ERROR);
+        throw new Error(`解压命令执行失败: ${result.stderr || result.stdout}`);
       }
       
       this.log('✅ 文件解压完成', LogLevel.INFO);
@@ -259,6 +345,9 @@ export class ArchiveTransfer {
 
       // 上传压缩包
       await this.uploadArchive(localArchivePath, remoteArchivePath);
+
+      // 验证压缩包完整性
+      await this.verifyArchive(remoteArchivePath, archiveName);
 
       // 解压文件
       await this.extractArchive(remoteArchivePath, archiveName);
