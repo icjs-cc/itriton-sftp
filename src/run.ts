@@ -8,8 +8,10 @@ import {
   RunResult, 
   TransferStatus, 
   TransferInfo,
-  LogLevel 
+  LogLevel,
+  TransferMode 
 } from './types.js';
+import { ArchiveTransfer } from './archive.js';
 
 /**
  * SFTP运行器类
@@ -60,7 +62,7 @@ export class SftpRunner {
     try {
       this.log('正在连接到SFTP服务器...', LogLevel.INFO);
       
-      const connectConfig: any = {
+      const connectConfig: Record<string, unknown> = {
         host: this.config.connection.host,
         port: this.config.connection.port || 22,
         username: this.config.connection.username,
@@ -264,6 +266,80 @@ export class SftpRunner {
   }
 
   /**
+   * 决定使用哪种传输模式
+   * @param fileCount 文件数量
+   * @returns 传输模式
+   */
+  private decideTransferMode(fileCount: number): TransferMode {
+    const mode = this.config.run.transferMode || TransferMode.AUTO;
+    const threshold = this.config.run.archiveThreshold || 10;
+
+    switch (mode) {
+      case TransferMode.SINGLE:
+        return TransferMode.SINGLE;
+      case TransferMode.ARCHIVE:
+        return TransferMode.ARCHIVE;
+      case TransferMode.AUTO:
+      default:
+        return fileCount >= threshold ? TransferMode.ARCHIVE : TransferMode.SINGLE;
+    }
+  }
+
+  /**
+   * 使用压缩传输
+   * @param files 文件列表
+   * @returns 传输结果
+   */
+  private async runArchiveTransfer(files: TransferInfo[]): Promise<{ uploadedFiles: number; duration: number; logs: string[] }> {
+    const archiveTransfer = new ArchiveTransfer(this.config, this.verbose);
+    const result = await archiveTransfer.transfer(files);
+    
+    if (!result.success) {
+      throw new Error(result.error || '压缩传输失败');
+    }
+
+    // 合并日志
+    this.logs.push(...result.logs);
+
+    return {
+      uploadedFiles: files.length,
+      duration: result.duration,
+      logs: result.logs
+    };
+  }
+
+  /**
+   * 使用单文件传输
+   * @param files 文件列表
+   * @returns 传输结果
+   */
+  private async runSingleTransfer(files: TransferInfo[]): Promise<{ uploadedFiles: number }> {
+    let uploadedFiles = 0;
+
+    for (const file of files) {
+      try {
+        await this.uploadFile(file);
+        uploadedFiles++;
+        
+        // 显示进度
+        if (!this.verbose) {
+          const progress = Math.round((uploadedFiles / files.length) * 100);
+          process.stdout.write(`\r上传进度: ${progress}% (${uploadedFiles}/${files.length})`);
+        }
+        } catch {
+          // 继续上传其他文件
+          this.log(`跳过失败的文件: ${file.localPath}`, LogLevel.WARN);
+        }
+    }
+    
+    if (!this.verbose) {
+      process.stdout.write('\n');
+    }
+
+    return { uploadedFiles };
+  }
+
+  /**
    * 执行运行
    * @param options 运行选项
    * @returns 运行结果
@@ -283,22 +359,26 @@ export class SftpRunner {
         throw new Error(`本地目录不存在: ${this.config.run.localPath}`);
       }
 
-      // 连接到服务器
-      await this.connect();
-
-      // 如果需要清空远程目录
-      if (this.config.run.cleanRemote) {
-        deletedFiles = await this.cleanRemoteDir(this.config.run.remotePath);
-        this.log(`🗑️  已清理 ${deletedFiles} 个文件`, LogLevel.INFO);
-      }
-
-      // 确保远程根目录存在
-      await this.ensureRemoteDir(this.config.run.remotePath);
-
       // 获取本地文件列表
       this.log('📋 正在扫描本地文件...', LogLevel.INFO);
       const files = await this.getLocalFiles(this.config.run.localPath);
       this.log(`📋 找到 ${files.length} 个文件需要上传`, LogLevel.INFO);
+
+      // 如果没有文件需要上传
+      if (files.length === 0) {
+        this.log('ℹ️  没有文件需要上传', LogLevel.INFO);
+        return {
+          success: true,
+          uploadedFiles: 0,
+          deletedFiles: 0,
+          duration: Date.now() - startTime,
+          logs: this.logs
+        };
+      }
+
+      // 决定传输模式
+      const transferMode = this.decideTransferMode(files.length);
+      this.log(`📦 使用传输模式: ${transferMode}`, LogLevel.INFO);
 
       // 如果是试运行，只显示将要上传的文件
       if (options.dryRun) {
@@ -306,42 +386,43 @@ export class SftpRunner {
         files.forEach(file => {
           this.log(`  ${file.localPath} -> ${file.remotePath}`, LogLevel.INFO);
         });
-        
-        await this.disconnect();
+        this.log(`📦 将使用 ${transferMode} 模式传输`, LogLevel.INFO);
         
         return {
           success: true,
           uploadedFiles: 0,
-          deletedFiles,
+          deletedFiles: 0,
           duration: Date.now() - startTime,
           logs: this.logs
         };
       }
 
-      // 上传文件
-      this.log('📤 开始上传文件...', LogLevel.INFO);
-      
-      for (const file of files) {
-        try {
-          await this.uploadFile(file);
-          uploadedFiles++;
-          
-          // 显示进度
-          if (!this.verbose) {
-            const progress = Math.round((uploadedFiles / files.length) * 100);
-            process.stdout.write(`\r上传进度: ${progress}% (${uploadedFiles}/${files.length})`);
-          }
-        } catch (error) {
-          // 继续上传其他文件
-          this.log(`跳过失败的文件: ${file.localPath}`, LogLevel.WARN);
-        }
-      }
-      
-      if (!this.verbose) {
-        process.stdout.write('\n');
-      }
+      // 根据传输模式执行不同的传输逻辑
+      if (transferMode === TransferMode.ARCHIVE) {
+        // 使用压缩传输
+        const result = await this.runArchiveTransfer(files);
+        uploadedFiles = result.uploadedFiles;
+      } else {
+        // 使用单文件传输
+        // 连接到服务器
+        await this.connect();
 
-      await this.disconnect();
+        // 如果需要清空远程目录
+        if (this.config.run.cleanRemote) {
+          deletedFiles = await this.cleanRemoteDir(this.config.run.remotePath);
+          this.log(`🗑️  已清理 ${deletedFiles} 个文件`, LogLevel.INFO);
+        }
+
+        // 确保远程根目录存在
+        await this.ensureRemoteDir(this.config.run.remotePath);
+
+        // 上传文件
+        this.log('📤 开始上传文件...', LogLevel.INFO);
+        const result = await this.runSingleTransfer(files);
+        uploadedFiles = result.uploadedFiles;
+
+        await this.disconnect();
+      }
 
       const duration = Date.now() - startTime;
       this.log(`✅ 运行完成! 用时 ${duration}ms`, LogLevel.INFO);

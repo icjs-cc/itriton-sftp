@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import inquirer from 'inquirer';
 import chalk from 'chalk';
-import { SftpConfig, SftpConfigFile, InitOptions } from './types.js';
+import { SftpConfig, SftpConfigFile, InitOptions, TransferMode } from './types.js';
 
 /**
  * 默认配置文件名
@@ -89,9 +89,34 @@ export function createDefaultConfig(name: string = 'default'): SftpConfig {
         '*.log'
       ],
       cleanRemote: false,
-      preserveStructure: true
+      preserveStructure: true,
+      transferMode: TransferMode.AUTO,
+      archiveThreshold: 10,
+      archiveFormat: 'tar.gz' as const,
+      extractCommand: 'cd {remotePath} && tar -xzf {archiveName} && rm {archiveName}'
     }
   };
+}
+
+/**
+ * 交互式配置答案接口
+ */
+interface ConfigAnswers {
+  name: string;
+  description: string;
+  host: string;
+  port: number;
+  username: string;
+  authType: 'password' | 'privateKey';
+  password?: string;
+  privateKey?: string;
+  passphrase?: string;
+  localPath: string;
+  remotePath: string;
+  cleanRemote: boolean;
+  exclude: string;
+  transferMode: string;
+  archiveThreshold?: number;
 }
 
 /**
@@ -101,7 +126,7 @@ export function createDefaultConfig(name: string = 'default'): SftpConfig {
 export async function interactiveConfig(): Promise<SftpConfig> {
   console.log(chalk.blue('🚀 开始创建SFTP运行配置...\n'));
   
-  const answers = await inquirer.prompt([
+  const answers = await inquirer.prompt<ConfigAnswers>([
     {
       type: 'input',
       name: 'name',
@@ -113,7 +138,7 @@ export async function interactiveConfig(): Promise<SftpConfig> {
       type: 'input',
       name: 'description',
       message: '配置描述:',
-      default: (answers: any) => `${answers.name} SFTP运行配置`
+      default: (answers: ConfigAnswers) => `${answers.name} SFTP运行配置`
     },
     {
       type: 'input',
@@ -146,14 +171,14 @@ export async function interactiveConfig(): Promise<SftpConfig> {
       type: 'password',
       name: 'password',
       message: '密码:',
-      when: (answers: any) => answers.authType === 'password',
+      when: (answers: ConfigAnswers) => answers.authType === 'password',
       mask: '*'
     },
     {
       type: 'input',
       name: 'privateKey',
       message: '私钥文件路径 (例如: ~/.ssh/id_rsa):',
-      when: (answers: any) => answers.authType === 'privateKey',
+      when: (answers: ConfigAnswers) => answers.authType === 'privateKey',
       validate: (input: string) => {
         if (!input.trim()) return '私钥文件路径不能为空';
         const expandedPath = input.replace(/^~/, process.env.HOME || '');
@@ -164,7 +189,7 @@ export async function interactiveConfig(): Promise<SftpConfig> {
       type: 'password',
       name: 'passphrase',
       message: '私钥密码 (可选):',
-      when: (answers: any) => answers.authType === 'privateKey',
+      when: (answers: ConfigAnswers) => answers.authType === 'privateKey',
       mask: '*'
     },
     {
@@ -192,6 +217,24 @@ export async function interactiveConfig(): Promise<SftpConfig> {
       name: 'exclude',
       message: '排除文件/目录 (逗号分隔):',
       default: 'node_modules,.git,.DS_Store,*.log'
+    },
+    {
+      type: 'list',
+      name: 'transferMode',
+      message: '传输模式:',
+      choices: [
+        { name: '自动选择 (推荐)', value: 'auto' },
+        { name: '单文件传输', value: 'single' },
+        { name: '压缩包传输', value: 'archive' }
+      ],
+      default: 'auto'
+    },
+    {
+      type: 'number',
+      name: 'archiveThreshold',
+      message: '自动切换到压缩传输的文件数量阈值:',
+      default: 10,
+      when: (answers: ConfigAnswers) => answers.transferMode === 'auto'
     }
   ]);
 
@@ -226,7 +269,11 @@ export async function interactiveConfig(): Promise<SftpConfig> {
       remotePath: answers.remotePath,
       exclude,
       cleanRemote: answers.cleanRemote,
-      preserveStructure: true
+      preserveStructure: true,
+      transferMode: answers.transferMode as TransferMode,
+      archiveThreshold: answers.archiveThreshold || 10,
+      archiveFormat: 'tar.gz' as const,
+      extractCommand: 'cd {remotePath} && tar -xzf {archiveName} && rm {archiveName}'
     }
   };
 }

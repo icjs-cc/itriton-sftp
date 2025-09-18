@@ -6,6 +6,22 @@ import { initConfig, getConfig, listConfigs, configExists } from './config.js';
 import { run } from './run.js';
 import { InitOptions, RunOptions } from './types.js';
 
+/**
+ * CLI选项接口
+ */
+interface InitCliOptions {
+  name?: string;
+  force?: boolean;
+  interactive?: boolean;
+}
+
+interface RunCliOptions {
+  config?: string;
+  verbose?: boolean;
+  dryRun?: boolean;
+  force?: boolean;
+}
+
 const program = new Command();
 
 // 设置程序信息
@@ -21,7 +37,7 @@ program
   .option('-n, --name <name>', '配置名称', 'default')
   .option('-f, --force', '强制覆盖现有配置文件', false)
   .option('--no-interactive', '使用默认模板，不进行交互式配置', false)
-  .action(async (options: any) => {
+  .action(async (options: InitCliOptions) => {
     try {
       const initOptions: InitOptions = {
         name: options.name,
@@ -44,7 +60,7 @@ program
   .option('-v, --verbose', '显示详细日志', false)
   .option('-d, --dry-run', '试运行，不实际上传文件', false)
   .option('-f, --force', '强制覆盖远程文件', false)
-  .action(async (options: any) => {
+  .action(async (options: RunCliOptions) => {
     try {
       // 检查配置文件是否存在
       if (!configExists()) {
@@ -117,7 +133,7 @@ program
           console.log(chalk.gray(`    ${config.description || '无描述'}`));
           console.log(chalk.gray(`    服务器: ${config.connection.host}:${config.connection.port || 22}`));
           console.log(chalk.gray(`    本地: ${config.run.localPath} -> 远程: ${config.run.remotePath}`));
-        } catch (error) {
+        } catch {
           console.log(chalk.red(`  • ${configName} (配置有误)`));
         }
       });

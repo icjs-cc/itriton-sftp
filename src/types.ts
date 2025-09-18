@@ -19,6 +19,18 @@ export interface SftpConnectionConfig {
 }
 
 /**
+ * 传输模式枚举
+ */
+export enum TransferMode {
+  /** 单文件传输 */
+  SINGLE = 'single',
+  /** 压缩包传输 */
+  ARCHIVE = 'archive',
+  /** 自动选择（根据文件数量） */
+  AUTO = 'auto'
+}
+
+/**
  * 运行配置接口
  */
 export interface RunConfig {
@@ -32,6 +44,14 @@ export interface RunConfig {
   cleanRemote?: boolean;
   /** 是否保留远程目录结构 */
   preserveStructure?: boolean;
+  /** 传输模式 */
+  transferMode?: TransferMode;
+  /** 自动模式下切换到压缩传输的文件数量阈值 */
+  archiveThreshold?: number;
+  /** 压缩格式，默认tar.gz */
+  archiveFormat?: 'tar.gz' | 'zip';
+  /** 服务器解压命令模板 */
+  extractCommand?: string;
 }
 
 /**
